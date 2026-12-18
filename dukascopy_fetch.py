@@ -9,7 +9,7 @@ Kullanım örnekleri:
   python dukascopy_fetch.py --pairs GBPJPY --workers 12 --out-dir ./out --work-dir ./ckpt
   python dukascopy_fetch.py --pairs TIER1 --workers 12 --hf-repo kullanici/montana-dukascopy-1m
 """
-import os, sys, re, gc, json, time, lzma, random, argparse, threading, traceback
+import os, sys, io, re, gc, json, time, lzma, zipfile, random, argparse, threading, traceback
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
@@ -36,17 +36,17 @@ STARTUP_PROBE                = True           # Başlangıçta tek URL ile hızl
 ABORT_ON_PROBE_FAIL          = True           # Probe 3/3 başarısız olursa saatlerce bekletmeden anında dur
 PROBE_TRIES                  = 3
 
-N_WORKERS                    = 16             # GitHub Azure VM için paralel bağlantı sayısı
-START_RPS                    = 20.0           # Başlangıç küresel istek/sn hızı
-MIN_RPS                      = 6.0            # Throttle sonrası taban hız
-MAX_RPS                      = 40.0           # Temiz seride çıkılabilecek tavan hız
-CONNECT_TIMEOUT              = 8
-READ_TIMEOUT                 = 18
-MAX_RETRIES                  = 4              # Ağ/429/5xx için istek başına deneme
+N_WORKERS                    = 10             # Dengeli paralellik (15 VM x 10 = 150 bağlantı)
+START_RPS                    = 12.0           # Başlangıç küresel istek/sn hızı
+MIN_RPS                      = 3.0            # Throttle sonrası taban hız
+MAX_RPS                      = 24.0           # Temiz seride çıkılabilecek tavan hız
+CONNECT_TIMEOUT              = 12
+READ_TIMEOUT                 = 30
+MAX_RETRIES                  = 5              # Ağ/429/5xx için istek başına deneme
 CORRUPT_RETRIES              = 2              # Bozuk LZMA/uzunluk için üst sınır (kalıcıysa atlanır)
 BACKOFF_BASE                 = 0.8            # sn; üstel + jitter
 BACKOFF_MAX                  = 15.0
-ROUND_RETRIES                = 2              # Yıl sonunda FAIL kalanlar için ek soğuma+tekrar turu
+ROUND_RETRIES                = 6              # Yıl sonunda FAIL kalanlar için ek soğuma+tekrar turu
 MAX_ACCEPTABLE_FAIL_PER_YEAR = 10             # Yılda <=10 başarısız yarı-gün varsa logla & devam et; >10 -> hata
 
 START_DATE                   = date(2003, 5, 4)
@@ -568,7 +568,7 @@ def process_year(ex, pair, y, s, e, ctx, rate_ctrl):
         if not pending:
             break
         if rnd < ROUND_RETRIES:
-            wait_s = 10 * (rnd + 1)
+            wait_s = min(60, 15 + 10 * rnd)
             print(f"   ! {pair} {y}: {len(pending)} istek FAIL ({_format_err_counts(year_stats)} | "
                   f"rps={rate_ctrl.rps:.1f}), tur {rnd + 1}/{ROUND_RETRIES} için {wait_s}s bekleniyor", flush=True)
             time.sleep(wait_s)
@@ -1029,12 +1029,83 @@ def merge_pair_shards(pair, merge_dir, expected_shards=0, hf_repo=""):
     return rep
 
 
+def download_gh_shards(repo, token, pair, dest_dir):
+    """GitHub Actions artifacts API üzerinden önceki + mevcut koşuların aktif dilimlerini indirip açar."""
+    api_headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    prefix = f"shard-{pair}-"
+    picked = {}
+    sess = requests.Session()
+    try:
+        page = 1
+        while True:
+            url = f"https://api.github.com/repos/{repo}/actions/artifacts?per_page=100&page={page}"
+            r = sess.get(url, headers=api_headers, timeout=(15, 30))
+            if r.status_code != 200:
+                raise RuntimeError(f"GitHub artifacts listesi alınamadı (HTTP {r.status_code}): {r.text[:300]}")
+            batch = r.json().get("artifacts", [])
+            for a in batch:
+                if a.get("expired") or int(a.get("size_in_bytes", 0)) <= 0:
+                    continue
+                name = str(a.get("name", ""))
+                if not name.startswith(prefix):
+                    continue
+                prev = picked.get(name)
+                if prev is None or str(a.get("created_at", "")) > str(prev.get("created_at", "")):
+                    picked[name] = a
+            if len(batch) < 100:
+                break
+            page += 1
+
+        os.makedirs(dest_dir, exist_ok=True)
+        for name in sorted(picked.keys()):
+            art = picked[name]
+            dl_url = art["archive_download_url"]
+            last_err = None
+            blob = None
+            for attempt in range(3):
+                try:
+                    r1 = sess.get(dl_url, headers=api_headers, allow_redirects=False, timeout=(15, 60))
+                    if r1.status_code in (301, 302, 303, 307, 308):
+                        loc = r1.headers.get("Location")
+                        if not loc:
+                            raise RuntimeError(f"Redirect Location eksik ({r1.status_code})")
+                        # Azure Blob SAS URL'sine Authorization başlığı gönderme
+                        r2 = sess.get(loc, headers={}, timeout=(15, 180))
+                        if r2.status_code != 200:
+                            raise RuntimeError(f"Artifact blob HTTP {r2.status_code}")
+                        blob = r2.content
+                        break
+                    elif r1.status_code == 200:
+                        blob = r1.content
+                        break
+                    else:
+                        raise RuntimeError(f"Artifact API HTTP {r1.status_code}")
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        time.sleep(2.0 * (attempt + 1))
+            if blob is None:
+                raise RuntimeError(f"{name} indirilemedi: {last_err!r}")
+            target_dir = os.path.join(dest_dir, name)
+            os.makedirs(target_dir, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+                zf.extractall(target_dir)
+    finally:
+        sess.close()
+    print(f"[GH Shards] {pair}: {len(picked)} dilim indirildi -> {dest_dir}", flush=True)
+    return sorted(picked.keys())
+
+
 def _build_arg_parser():
     ap = argparse.ArgumentParser(description="Dukascopy 1m (BID+ASK) -> Snappy Parquet indirici")
     ap.add_argument("--pairs", default=None, help="ALL, TIER1, TIER2 veya virgüllü liste (ör. GBPJPY,AUDJPY)")
     ap.add_argument("--probe-only", action="store_true", help="Startup probe + 5 günlük hız benchmark'ı yap ve çık")
     ap.add_argument("--test", action="store_true", help="TEST_MODE=True (1 haftalık GBPJPY doğrulama)")
-    ap.add_argument("--workers", type=int, default=None, help="Paralel worker sayısı (varsayılan 16)")
+    ap.add_argument("--workers", type=int, default=None, help="Paralel worker sayısı (varsayılan 10)")
     ap.add_argument("--out-dir", default=None, help="Parquet çıktı klasörü")
     ap.add_argument("--work-dir", default=None, help="Checkpoint + rapor klasörü")
     ap.add_argument("--no-abort-probe", action="store_true", help="Probe başarısız olsa da devam et")
@@ -1044,6 +1115,7 @@ def _build_arg_parser():
     ap.add_argument("--raw-only", action="store_true", help="Dilim ham parquet+json üret (temizlik/merge yok)")
     ap.add_argument("--merge-dir", default=None, help="Dilimleri toplayıp global temizlik+merge yapacağı kök klasör")
     ap.add_argument("--expected-shards", type=int, default=0, help="Merge öncesi beklenen dilim sayısı (0=kontrol yok)")
+    ap.add_argument("--gh-repo", default="", help="GitHub repo (owner/name) — önceki koşu dilimlerini API'den indirir")
     return ap
 
 
@@ -1064,6 +1136,11 @@ def main(argv=None):
     if hf_repo and not os.environ.get("HF_TOKEN"):
         raise RuntimeError("--hf-repo kullanmak için HF_TOKEN ortam değişkeni (Secret) tanımlı olmalıdır.")
 
+    gh_repo = str(args.gh_repo or "").strip()
+    gh_token = os.environ.get("GITHUB_TOKEN", "")
+    if gh_repo and args.merge_dir and not gh_token:
+        raise RuntimeError("--gh-repo kullanmak için GITHUB_TOKEN ortam değişkeni tanımlı olmalıdır.")
+
     _refresh_date_and_pairs(args.pairs, start_year=args.start_year, end_year=args.end_year)
     _setup_paths(mount_drive=(not args.probe_only and not args.merge_dir and not args.out_dir and not args.work_dir),
                  out_dir=args.out_dir, work_dir=args.work_dir)
@@ -1077,10 +1154,12 @@ def main(argv=None):
         os.makedirs(REPORT_DIR, exist_ok=True)
         t0 = time.time()
         print(f"[Merge Modu] {ENV_NAME} | MERGE_DIR={args.merge_dir} | OUT_DIR={OUT_DIR} | "
-              f"expected_shards={args.expected_shards} | HF={hf_repo or 'OFF'}", flush=True)
+              f"expected_shards={args.expected_shards} | GH={gh_repo or 'OFF'} | HF={hf_repo or 'OFF'}", flush=True)
         reports, failures = [], {}
         for pair in PAIRS:
             try:
+                if gh_repo:
+                    download_gh_shards(gh_repo, gh_token, pair, args.merge_dir)
                 rep = merge_pair_shards(pair, args.merge_dir, expected_shards=args.expected_shards, hf_repo=hf_repo)
                 if rep is not None:
                     reports.append(rep)
