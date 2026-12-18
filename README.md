@@ -125,6 +125,7 @@ jobs:
             --start-year "${SY}" \
             --end-year "${EY}" \
             --raw-only \
+            --no-abort-probe \
             --workers "${WORKERS}" \
             --out-dir ./shard_out \
             --work-dir ./ckpt
