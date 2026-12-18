@@ -1,0 +1,134 @@
+name: Dukascopy 1m Fetcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Çalışma modu"
+        required: true
+        default: "probe"
+        type: choice
+        options:
+          - probe
+          - tier1
+          - tier2
+          - custom
+      custom_pairs:
+        description: "mode=custom için virgülle ayrılmış pariteler"
+        required: false
+        default: "GBPJPY,AUDJPY"
+        type: string
+      workers:
+        description: "Paralel bağlantı sayısı (önerilen 12-16)"
+        required: false
+        default: "12"
+        type: string
+      hf_repo:
+        description: "Opsiyonel Hugging Face dataset (örn. kullanici/montana-1m). Boşsa GitHub Artifact olarak indirilir."
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  probe:
+    if: ${{ inputs.mode == 'probe' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --quiet requests numpy pandas pyarrow
+
+      - name: Run Azure IP speed probe
+        env:
+          WORKERS: ${{ inputs.workers }}
+        run: python dukascopy_fetch.py --probe-only --workers "${WORKERS}"
+
+  prepare:
+    if: ${{ inputs.mode != 'probe' }}
+    runs-on: ubuntu-latest
+    outputs:
+      pairs: ${{ steps.set.outputs.pairs }}
+    steps:
+      - name: Build pair matrix
+        id: set
+        env:
+          MODE: ${{ inputs.mode }}
+          CUSTOM: ${{ inputs.custom_pairs }}
+        run: |
+          python - <<'PY'
+          import json, os
+
+          tier1 = ["GBPJPY", "AUDJPY", "CADJPY", "CHFJPY", "EURCHF", "EURAUD", "EURCAD", "GBPAUD", "GBPCAD"]
+          tier2 = ["GBPCHF", "EURNZD", "GBPNZD", "NZDJPY", "AUDCAD", "AUDCHF", "AUDNZD", "CADCHF", "NZDCAD", "NZDCHF"]
+
+          mode = os.environ["MODE"].strip().lower()
+          if mode == "tier1":
+              pairs = tier1
+          elif mode == "tier2":
+              pairs = tier2
+          elif mode == "custom":
+              pairs = [p.strip().upper() for p in os.environ["CUSTOM"].split(",") if p.strip()]
+          else:
+              raise ValueError(f"Geçersiz mode={mode}")
+
+          if not pairs:
+              raise ValueError("Parite listesi boş!")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"pairs={json.dumps(pairs)}\n")
+          print("Seçilen pariteler:", pairs)
+          PY
+
+  download:
+    needs: prepare
+    if: ${{ inputs.mode != 'probe' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        pair: ${{ fromJson(needs.prepare.outputs.pairs) }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --quiet requests numpy pandas pyarrow huggingface_hub
+
+      - name: Fetch and clean ${{ matrix.pair }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          PAIR: ${{ matrix.pair }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          args=(--pairs "${PAIR}" --workers "${WORKERS}" --out-dir ./out --work-dir ./ckpt)
+          if [ -n "${HF_REPO}" ]; then
+            args+=(--hf-repo "${HF_REPO}")
+          fi
+          python dukascopy_fetch.py "${args[@]}"
+
+      - name: Upload parquet & report artifact
+        if: ${{ inputs.hf_repo == '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dukascopy-${{ matrix.pair }}
+          path: |
+            ./out/${{ matrix.pair }}.parquet
+            ./ckpt/reports/${{ matrix.pair }}.json
+          retention-days: 14
+          if-no-files-found: error
