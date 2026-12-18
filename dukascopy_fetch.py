@@ -9,7 +9,7 @@ Kullanım örnekleri:
   python dukascopy_fetch.py --pairs GBPJPY --workers 12 --out-dir ./out --work-dir ./ckpt
   python dukascopy_fetch.py --pairs TIER1 --workers 12 --hf-repo kullanici/montana-dukascopy-1m
 """
-import os, sys, gc, json, time, lzma, random, argparse, threading, traceback
+import os, sys, re, gc, json, time, lzma, random, argparse, threading, traceback
 from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
@@ -36,12 +36,12 @@ STARTUP_PROBE                = True           # Başlangıçta tek URL ile hızl
 ABORT_ON_PROBE_FAIL          = True           # Probe 3/3 başarısız olursa saatlerce bekletmeden anında dur
 PROBE_TRIES                  = 3
 
-N_WORKERS                    = 12             # eski.TXT'de kanıtlanmış paralel bağlantı sayısı
+N_WORKERS                    = 16             # GitHub Azure VM için paralel bağlantı sayısı
 START_RPS                    = 20.0           # Başlangıç küresel istek/sn hızı
 MIN_RPS                      = 6.0            # Throttle sonrası taban hız
 MAX_RPS                      = 40.0           # Temiz seride çıkılabilecek tavan hız
 CONNECT_TIMEOUT              = 8
-READ_TIMEOUT                 = 25
+READ_TIMEOUT                 = 18
 MAX_RETRIES                  = 4              # Ağ/429/5xx için istek başına deneme
 CORRUPT_RETRIES              = 2              # Bozuk LZMA/uzunluk için üst sınır (kalıcıysa atlanır)
 BACKOFF_BASE                 = 0.8            # sn; üstel + jitter
@@ -142,7 +142,7 @@ def _setup_paths(mount_drive=False, out_dir=None, work_dir=None):
     return ENV_NAME, OUT_DIR, WORK_DIR, REPORT_DIR
 
 
-def _refresh_date_and_pairs(pairs_arg=None):
+def _refresh_date_and_pairs(pairs_arg=None, start_year=None, end_year=None):
     global PAIRS, START_DATE, END_DATE
     if TEST_MODE:
         PAIRS = [TEST_PAIR]
@@ -150,8 +150,16 @@ def _refresh_date_and_pairs(pairs_arg=None):
         END_DATE = date(2024, 1, 14)
     else:
         PAIRS = _parse_pairs_arg(pairs_arg)
-        START_DATE = date(2003, 5, 4)
-        END_DATE = END_DATE_OVERRIDE or max(datetime.now(timezone.utc).date() - timedelta(days=1), MIN_END_DATE)
+        base_start = date(2003, 5, 4)
+        base_end = END_DATE_OVERRIDE or max(datetime.now(timezone.utc).date() - timedelta(days=1), MIN_END_DATE)
+        if start_year is not None:
+            base_start = max(base_start, date(int(start_year), 1, 1))
+        if end_year is not None:
+            base_end = min(base_end, date(int(end_year), 12, 31))
+        if base_start > base_end:
+            raise ValueError(f"Geçersiz tarih aralığı: {base_start} > {base_end}")
+        START_DATE = base_start
+        END_DATE = base_end
 
 
 _refresh_date_and_pairs()
@@ -159,6 +167,7 @@ _setup_paths(mount_drive=False)
 
 URL = "https://datafeed.dukascopy.com/datafeed/{pair}/{year}/{month0:02d}/{day:02d}/{side}_candles_min_1.bi5"
 
+RAW_COLS = ["t", "b_o", "b_c", "b_l", "b_h", "b_v", "a_o", "a_c", "a_l", "a_h", "a_v"]
 COLUMNS = ["datetime",
            "bid_open", "bid_high", "bid_low", "bid_close", "bid_volume",
            "ask_open", "ask_high", "ask_low", "ask_close", "ask_volume",
@@ -858,16 +867,183 @@ def run_pair(ex, pair, ctx, rate_ctrl, hf_repo=""):
     return rep
 
 
+def _empty_raw_df():
+    return pd.DataFrame({
+        "t": np.empty(0, np.int64),
+        **{f"{p}_{k}": np.empty(0, np.int32) for p in ("b", "a") for k in ("o", "c", "l", "h")},
+        "b_v": np.empty(0, np.float32),
+        "a_v": np.empty(0, np.float32),
+    })[RAW_COLS]
+
+
+def run_raw_shard(ex, pair, sy, ey, ctx, rate_ctrl):
+    """Belirli [sy..ey] yıl aralığı için ham bid+ask inner-join dilimini indirir ve yazar."""
+    tag = f"{pair}_{sy}_{ey}_raw"
+    raw_pq = os.path.join(OUT_DIR, tag + ".parquet")
+    raw_js = os.path.join(OUT_DIR, tag + ".json")
+
+    for y, s, e in year_spans():
+        if os.path.exists(ck_base(pair, y, e) + ".json"):
+            continue
+        t1 = time.time()
+        st = process_year(ex, pair, y, s, e, ctx, rate_ctrl)
+        el = time.time() - ctx["t0"]
+        rate = ctx["done"] / el if el > 0 else 0.0
+        eta = (ctx["total"] - ctx["done"]) / rate if rate > 0 else float("nan")
+        pct = 100.0 * ctx["done"] / ctx["total"] if ctx["total"] > 0 else 100.0
+        ec = st.get("err_counts", {})
+        print(
+            f"[{pair} {sy}-{ey}] {y}: {st['rows']:>7,} satır | gün bid/ask {st['days_with_bid']}/{st['days_with_ask']} | "
+            f"eks={st.get('missing_count', 0)} crp={st.get('corrupt_count', 0)} | "
+            f"{time.time() - t1:5.1f}s | rps={rate_ctrl.rps:.1f} | "
+            f"err(429={ec.get('err_429', 0)},5xx={ec.get('err_5xx', 0)},"
+            f"to={ec.get('err_timeout', 0)},lz={ec.get('err_lzma', 0)}) | "
+            f"dilim {ctx['done']}/{ctx['total']} ({pct:.1f}%), {rate:.1f} gün/s, ETA {eta / 60:.1f} dk",
+            flush=True,
+        )
+
+    parts, bid_rows, ask_rows = [], 0, 0
+    missing_req, corrupt_req = 0, 0
+    missing_list, corrupt_list = [], []
+    for y, s, e in year_spans():
+        base = ck_base(pair, y, e)
+        with open(base + ".json") as f:
+            ys = json.load(f)
+        bid_rows += ys["bid_rows"]
+        ask_rows += ys["ask_rows"]
+        missing_req += ys.get("missing_count", 0)
+        corrupt_req += ys.get("corrupt_count", 0)
+        missing_list.extend(ys.get("missing_requests", []))
+        corrupt_list.extend(ys.get("corrupt_requests", []))
+        if ys["rows"] > 0:
+            parts.append(pd.read_parquet(base + ".parquet"))
+
+    raw_df = pd.concat(parts, ignore_index=True) if parts else _empty_raw_df()
+    raw_df = raw_df[RAW_COLS]
+    del parts
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    tmp_pq = raw_pq + ".tmp"
+    raw_df.to_parquet(tmp_pq, engine="pyarrow", compression="snappy", index=False)
+    os.replace(tmp_pq, raw_pq)
+
+    meta = dict(
+        pair=pair, start_year=int(sy), end_year=int(ey),
+        rows=int(len(raw_df)), bid_rows=int(bid_rows), ask_rows=int(ask_rows),
+        missing_count=int(missing_req), corrupt_count=int(corrupt_req),
+        missing_requests=missing_list[:50], corrupt_requests=corrupt_list[:50],
+    )
+    _atomic_json(raw_js, meta)
+
+    if not KEEP_CHECKPOINTS:
+        for y, s, e in year_spans():
+            for ext in (".parquet", ".json"):
+                p = ck_base(pair, y, e) + ext
+                if os.path.exists(p):
+                    os.remove(p)
+
+    print(f"[{pair} {sy}-{ey}] DİLİM TAMAM: {len(raw_df):,} ham satır | eks={missing_req} crp={corrupt_req}", flush=True)
+    del raw_df
+    gc.collect()
+    return meta
+
+
+def merge_pair_shards(pair, merge_dir, expected_shards=0, hf_repo=""):
+    """Dilim parquet + json dosyalarını kronolojik birleştirir, tam temizlik ve şema doğrulaması yapar."""
+    final = os.path.join(OUT_DIR, f"{pair}.parquet")
+    rep_path = os.path.join(REPORT_DIR, f"{pair}.json")
+    if not FORCE_REBUILD and hf_repo and _hf_file_exists(hf_repo, f"{pair}.parquet"):
+        print(f"[{pair}] Hugging Face üzerinde zaten mevcut ({hf_repo}/{pair}.parquet), atlanıyor", flush=True)
+        return None
+
+    pat = re.compile(rf"^{re.escape(pair)}_(\d{{4}})_(\d{{4}})_raw\.json$")
+    found = []
+    for root, _, files in os.walk(merge_dir):
+        for fn in files:
+            m = pat.match(fn)
+            if m:
+                found.append((int(m.group(1)), int(m.group(2)), root, fn))
+    found.sort(key=lambda x: (x[0], x[1]))
+
+    if expected_shards > 0 and len(found) != expected_shards:
+        tags = [(s, e) for s, e, _, _ in found]
+        raise RuntimeError(f"{pair}: beklenen {expected_shards} dilim yerine {len(found)} bulundu: {tags}")
+    if not found:
+        raise RuntimeError(f"{pair}: {merge_dir} altında hiç dilim bulunamadı")
+
+    parts, bid_rows, ask_rows = [], 0, 0
+    missing_req, corrupt_req = 0, 0
+    missing_list, corrupt_list = [], []
+    for sy, ey, root, fn in found:
+        js_path = os.path.join(root, fn)
+        pq_path = js_path[:-5] + ".parquet"
+        with open(js_path) as f:
+            ms = json.load(f)
+        bid_rows += ms.get("bid_rows", 0)
+        ask_rows += ms.get("ask_rows", 0)
+        missing_req += ms.get("missing_count", 0)
+        corrupt_req += ms.get("corrupt_count", 0)
+        missing_list.extend(ms.get("missing_requests", []))
+        corrupt_list.extend(ms.get("corrupt_requests", []))
+        if ms.get("rows", 0) > 0:
+            if not os.path.exists(pq_path):
+                raise RuntimeError(f"{pair}: dilim parquet eksik: {pq_path}")
+            parts.append(pd.read_parquet(pq_path))
+
+    if not parts:
+        raise RuntimeError(f"{pair}: tüm dilimlerde toplam 0 satır var")
+    raw = pd.concat(parts, ignore_index=True)
+    del parts
+
+    df, st = clean_pair(pair, raw)
+    del raw
+    st["unmatched_bid_ask_dropped"] = int(bid_rows + ask_rows - 2 * st["joined_rows"])
+    st["missing_req"] = int(missing_req)
+    st["corrupt_req"] = int(corrupt_req)
+    st["shards_merged"] = len(found)
+    st["missing_requests_sample"] = missing_list[:50]
+    st["corrupt_requests_sample"] = corrupt_list[:50]
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    tmp = final + ".tmp"
+    df.to_parquet(tmp, engine="pyarrow", compression="snappy", index=False)
+    os.replace(tmp, final)
+    verify_parquet(final)
+
+    removed = sum(st.get(k, 0) for k in ("invalid_price", "invalid_volume", "geometry", "inverted_quotes",
+                                         "bad_spread", "spike_removed", "weekend_dead_dropped"))
+    rep = dict(pair=pair, start_utc=str(df["datetime"].iloc[0]), end_utc=str(df["datetime"].iloc[-1]),
+               rows=int(len(df)), file_mb=round(os.path.getsize(final) / 1e6, 1),
+               removed_bad_rows=int(removed), **st)
+    _atomic_json(rep_path, rep)
+    del df
+    gc.collect()
+
+    if hf_repo:
+        _hf_upload_with_retry(hf_repo, final, f"{pair}.parquet")
+        _hf_upload_with_retry(hf_repo, rep_path, f"reports/{pair}.json")
+
+    print(f"[{pair}] MERGE TAMAM ({len(found)} dilim): {rep['rows']:,} satır, {rep['file_mb']} MB, "
+          f"eks={missing_req}, crp={corrupt_req}, {rep['start_utc']} -> {rep['end_utc']}", flush=True)
+    return rep
+
+
 def _build_arg_parser():
     ap = argparse.ArgumentParser(description="Dukascopy 1m (BID+ASK) -> Snappy Parquet indirici")
     ap.add_argument("--pairs", default=None, help="ALL, TIER1, TIER2 veya virgüllü liste (ör. GBPJPY,AUDJPY)")
     ap.add_argument("--probe-only", action="store_true", help="Startup probe + 5 günlük hız benchmark'ı yap ve çık")
     ap.add_argument("--test", action="store_true", help="TEST_MODE=True (1 haftalık GBPJPY doğrulama)")
-    ap.add_argument("--workers", type=int, default=None, help="Paralel worker sayısı (varsayılan 12)")
+    ap.add_argument("--workers", type=int, default=None, help="Paralel worker sayısı (varsayılan 16)")
     ap.add_argument("--out-dir", default=None, help="Parquet çıktı klasörü")
     ap.add_argument("--work-dir", default=None, help="Checkpoint + rapor klasörü")
     ap.add_argument("--no-abort-probe", action="store_true", help="Probe başarısız olsa da devam et")
     ap.add_argument("--hf-repo", default="", help="Opsiyonel Hugging Face dataset repo (HF_TOKEN gerekir)")
+    ap.add_argument("--start-year", type=int, default=None, help="Başlangıç yılı (örn. 2003)")
+    ap.add_argument("--end-year", type=int, default=None, help="Bitiş yılı (örn. 2006)")
+    ap.add_argument("--raw-only", action="store_true", help="Dilim ham parquet+json üret (temizlik/merge yok)")
+    ap.add_argument("--merge-dir", default=None, help="Dilimleri toplayıp global temizlik+merge yapacağı kök klasör")
+    ap.add_argument("--expected-shards", type=int, default=0, help="Merge öncesi beklenen dilim sayısı (0=kontrol yok)")
     return ap
 
 
@@ -888,13 +1064,51 @@ def main(argv=None):
     if hf_repo and not os.environ.get("HF_TOKEN"):
         raise RuntimeError("--hf-repo kullanmak için HF_TOKEN ortam değişkeni (Secret) tanımlı olmalıdır.")
 
-    _refresh_date_and_pairs(args.pairs)
-    _setup_paths(mount_drive=(not args.probe_only and not args.out_dir and not args.work_dir),
+    _refresh_date_and_pairs(args.pairs, start_year=args.start_year, end_year=args.end_year)
+    _setup_paths(mount_drive=(not args.probe_only and not args.merge_dir and not args.out_dir and not args.work_dir),
                  out_dir=args.out_dir, work_dir=args.work_dir)
 
     if args.probe_only:
         print(f"[Probe Modu] WORKERS={N_WORKERS} RPS={START_RPS} [{MIN_RPS}..{MAX_RPS}]", flush=True)
         return run_probe_benchmark()
+
+    if args.merge_dir:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        os.makedirs(REPORT_DIR, exist_ok=True)
+        t0 = time.time()
+        print(f"[Merge Modu] {ENV_NAME} | MERGE_DIR={args.merge_dir} | OUT_DIR={OUT_DIR} | "
+              f"expected_shards={args.expected_shards} | HF={hf_repo or 'OFF'}", flush=True)
+        reports, failures = [], {}
+        for pair in PAIRS:
+            try:
+                rep = merge_pair_shards(pair, args.merge_dir, expected_shards=args.expected_shards, hf_repo=hf_repo)
+                if rep is not None:
+                    reports.append(rep)
+            except Exception as exc:
+                failures[pair] = repr(exc)
+                print(f"[{pair}] MERGE HATA: {exc!r}", flush=True)
+                traceback.print_exc()
+            gc.collect()
+
+        qr = dict(generated_utc=datetime.now(timezone.utc).isoformat(), mode="merge",
+                  pairs=reports, failures=failures)
+        with open(os.path.join(OUT_DIR, "quality_report.json"), "w") as f:
+            json.dump(qr, f, indent=1)
+        if reports:
+            tab = pd.DataFrame([{
+                "pair": r["pair"], "shards": r.get("shards_merged", 0),
+                "start_utc": r["start_utc"][:16], "end_utc": r["end_utc"][:16], "rows": r["rows"],
+                "MB": r["file_mb"], "miss_req": r.get("missing_req", 0), "crp_req": r.get("corrupt_req", 0),
+                "removed": r["removed_bad_rows"], "inverted": r["inverted_quotes"],
+                "spike": r["spike_removed"], "med_price": round(r["median_price"], 5),
+                "spr_pip": round(r["median_spread_pips"], 2), "spr_bps": round(r["median_spread_bps"], 2),
+                "zero_vol%": round(r["zero_volume_ratio"] * 100, 2), "wkend_dead": r["weekend_dead_bars_found"],
+                "NaN": r["nan_count"]} for r in reports])
+            print("\n" + tab.to_string(index=False))
+        print(f"\nMerge süresi: {(time.time() - t0):.1f}s | rapor: {OUT_DIR}/quality_report.json")
+        if failures:
+            raise RuntimeError(f"Merge başarısız pariteler: {failures}")
+        return reports
 
     os.makedirs(OUT_DIR, exist_ok=True)
     os.makedirs(REPORT_DIR, exist_ok=True)
@@ -902,7 +1116,7 @@ def main(argv=None):
     print(
         f"Aralık: {START_DATE} -> {END_DATE} | {len(PAIRS)} parite ({PAIRS if len(PAIRS) <= 5 else f'N={len(PAIRS)}'}) | "
         f"WORKERS={N_WORKERS} RPS={START_RPS} [{MIN_RPS}..{MAX_RPS}] | "
-        f"TEST_MODE={TEST_MODE} | DROP_DEAD_WEEKEND={DROP_DEAD_WEEKEND} | HF={hf_repo or 'OFF'}",
+        f"RAW_ONLY={args.raw_only} | TEST_MODE={TEST_MODE} | DROP_DEAD_WEEKEND={DROP_DEAD_WEEKEND} | HF={hf_repo or 'OFF'}",
         flush=True,
     )
 
@@ -911,7 +1125,7 @@ def main(argv=None):
 
     total = 0
     for pair in PAIRS:
-        if not FORCE_REBUILD and os.path.exists(os.path.join(OUT_DIR, f"{pair}.parquet")) \
+        if (not args.raw_only) and (not FORCE_REBUILD) and os.path.exists(os.path.join(OUT_DIR, f"{pair}.parquet")) \
                 and os.path.exists(os.path.join(REPORT_DIR, f"{pair}.json")):
             continue
         for y, s, e in year_spans():
@@ -919,6 +1133,23 @@ def main(argv=None):
                 total += sum(1 for _ in days_in(s, e))
     ctx = dict(done=0, total=max(total, 1), t0=time.time())
     rate_ctrl = RateController()
+
+    if args.raw_only:
+        sy = args.start_year if args.start_year is not None else START_DATE.year
+        ey = args.end_year if args.end_year is not None else END_DATE.year
+        shard_reports, failures = [], {}
+        with ThreadPoolExecutor(max_workers=N_WORKERS) as ex:
+            for pair in PAIRS:
+                try:
+                    shard_reports.append(run_raw_shard(ex, pair, sy, ey, ctx, rate_ctrl))
+                except Exception as exc:
+                    failures[pair] = repr(exc)
+                    print(f"[{pair}] SHARD HATA: {exc!r}", flush=True)
+                    traceback.print_exc()
+                gc.collect()
+        if failures:
+            raise RuntimeError(f"Başarısız dilim pariteleri: {failures}")
+        return shard_reports
 
     reports, failures = [], {}
     with ThreadPoolExecutor(max_workers=N_WORKERS) as ex:
